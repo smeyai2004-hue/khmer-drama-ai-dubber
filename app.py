@@ -2,6 +2,7 @@ import os
 import re
 import io
 import json
+import math
 import wave
 import time
 import base64
@@ -156,6 +157,12 @@ DRAMA_STYLES = {
     ),
 }
 
+AUDIO_MIX_MODES = {
+    "🔇 បិទសំឡេងដើមទាំងស្រុង (លឺតែសំឡេងខ្មែរច្បាស់ ១០០%)": "mute",
+    "🎧 បន្ថយសំឡេងដើមខ្លាំង + Auto-Duck (ពេលខ្មែរនិយាយបាត់សំឡេងដើម)": "duck",
+    "🎵 លាយសំឡេងដើមធម្មតា (តាមកម្រិត Slider)": "normal",
+}
+
 SOURCE_LANGUAGES = [
     "ស្វែងរកស្វ័យប្រវត្តិ (Auto Detect)",
     "ចិន (Chinese)",
@@ -203,7 +210,7 @@ CHAT_MODES = {
 
 
 # ==========================================
-# 4. Built-in FFmpeg, Gemini & TTS Engine
+# 4. Built-in FFmpeg, Chunked Gemini & TTS Engine
 # ==========================================
 def check_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
@@ -251,31 +258,84 @@ def has_audio_stream(file_path: str) -> bool:
     return code == 0 and bool(out.strip())
 
 
-def prepare_media_for_gemini(video_path: str, work_dir: str, include_video: bool = False) -> Tuple[str, str]:
-    if include_video:
-        out_path = os.path.join(work_dir, "gemini_input_360p.mp4")
-        cmd = [
-            "ffmpeg", "-y", "-i", video_path,
-            "-vf", "scale=-2:360",
-            "-r", "2",
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
-            "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k",
-            out_path,
-        ]
-        code, _, _ = run_cmd(cmd)
-        if code == 0 and os.path.exists(out_path):
-            return out_path, "video/mp4"
+def split_media_into_chunks(
+    video_path: str,
+    work_dir: str,
+    total_duration: float,
+    chunk_sec: int = 45,
+    include_video: bool = False,
+) -> List[Dict]:
+    """
+    Split video/audio into short chunks (default 45s) so Gemini translates 100% of every
+    single dialogue line from 0:00 to the very end without skipping or stopping early.
+    """
+    chunks = []
+    if total_duration <= 0:
+        total_duration = 60.0
 
-    out_audio = os.path.join(work_dir, "gemini_input_audio.mp3")
-    cmd = [
-        "ffmpeg", "-y", "-i", video_path,
-        "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
-        out_audio,
-    ]
-    code, _, err = run_cmd(cmd)
-    if code != 0 or not os.path.exists(out_audio):
-        raise RuntimeError(f"មិនអាចដកសំឡេងចេញពីវីដេអូបានទេ៖ {err[-300:]}")
-    return out_audio, "audio/mp3"
+    # If video is short (<= chunk_sec + 10s), process as 1 chunk
+    if total_duration <= chunk_sec + 10:
+        ranges = [(0.0, total_duration)]
+    else:
+        ranges = []
+        t = 0.0
+        while t < total_duration - 0.5:
+            end_t = min(total_duration, t + chunk_sec)
+            # Avoid tiny trailing chunk (< 8s) by merging it into the previous chunk
+            if total_duration - end_t < 8.0 and end_t < total_duration:
+                end_t = total_duration
+            ranges.append((t, end_t))
+            t = end_t
+
+    for idx, (c_start, c_end) in enumerate(ranges):
+        c_dur = max(0.5, c_end - c_start)
+        if include_video:
+            out_path = os.path.join(work_dir, f"chunk_{idx:03d}.mp4")
+            cmd = [
+                "ffmpeg", "-y",
+                "-ss", f"{c_start:.2f}",
+                "-i", video_path,
+                "-t", f"{c_dur:.2f}",
+                "-vf", "scale=-2:360",
+                "-r", "2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "32",
+                "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "48k",
+                out_path,
+            ]
+            code, _, _ = run_cmd(cmd)
+            if code == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 500:
+                chunks.append({
+                    "index": idx,
+                    "start": c_start,
+                    "end": c_end,
+                    "duration": c_dur,
+                    "path": out_path,
+                    "mime": "video/mp4",
+                })
+                continue
+
+        out_audio = os.path.join(work_dir, f"chunk_{idx:03d}.mp3")
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", f"{c_start:.2f}",
+            "-i", video_path,
+            "-t", f"{c_dur:.2f}",
+            "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k",
+            out_audio,
+        ]
+        code, _, err = run_cmd(cmd)
+        if code != 0 or not os.path.exists(out_audio):
+            raise RuntimeError(f"មិនអាចកាត់សំឡេងវគ្គទី {idx + 1} បានទេ៖ {err[-300:]}")
+        chunks.append({
+            "index": idx,
+            "start": c_start,
+            "end": c_end,
+            "duration": c_dur,
+            "path": out_audio,
+            "mime": "audio/mp3",
+        })
+
+    return chunks
 
 
 def parse_api_keys(raw_text: str) -> List[str]:
@@ -333,10 +393,13 @@ def clean_text_for_tts(text: str) -> str:
 
 
 def _extract_json_array(raw_text: str) -> List[Dict]:
+    """Parse JSON array cleanly, including recovery if Gemini truncated the final item."""
     cleaned = (raw_text or "").strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    # 1. Standard JSON parse
     try:
         data = json.loads(cleaned)
         if isinstance(data, list):
@@ -346,15 +409,39 @@ def _extract_json_array(raw_text: str) -> List[Dict]:
                 if isinstance(data.get(key), list):
                     return data[key]
     except json.JSONDecodeError:
-        match = re.search(r"\[.*\]", cleaned, re.DOTALL)
-        if match:
+        pass
+
+    # 2. Extract array block
+    match = re.search(r"\[.*\]", cleaned, re.DOTALL)
+    if match:
+        try:
             data = json.loads(match.group(0))
             if isinstance(data, list):
                 return data
+        except json.JSONDecodeError:
+            pass
+
+    # 3. Truncated JSON recovery: salvage every complete {...} object
+    recovered = []
+    for obj_match in re.finditer(r"\{[^{}]*\}", cleaned, re.DOTALL):
+        try:
+            obj = json.loads(obj_match.group(0))
+            if isinstance(obj, dict) and ("khmer" in obj or "start" in obj):
+                recovered.append(obj)
+        except json.JSONDecodeError:
+            continue
+    if recovered:
+        return recovered
+
     raise ValueError("Gemini មិនបានបញ្ជូនទិន្នន័យ JSON ត្រឹមត្រូវទេ។ សូមព្យាយាមម្តងទៀត។")
 
 
-def _normalize_segments(raw_segments: List[Dict], video_duration: float) -> List[Dict]:
+def _normalize_chunk_segments(
+    raw_segments: List[Dict],
+    chunk_start: float,
+    chunk_duration: float,
+    video_duration: float,
+) -> List[Dict]:
     valid_speakers = set(SPEAKER_PROFILES.keys())
     cleaned = []
     for item in raw_segments:
@@ -364,16 +451,22 @@ def _normalize_segments(raw_segments: List[Dict], video_duration: float) -> List
         if not khmer_text:
             continue
         try:
-            start = max(0.0, float(item.get("start", 0.0)))
-            end = float(item.get("end", start + 2.0))
+            rel_start = max(0.0, float(item.get("start", 0.0)))
+            rel_end = float(item.get("end", rel_start + 2.0))
         except (ValueError, TypeError):
             continue
 
+        # Clamp within chunk bounds before applying global offset
+        rel_start = min(rel_start, max(0.0, chunk_duration - 0.1))
+        rel_end = min(rel_end, chunk_duration)
+        if rel_end <= rel_start + 0.12:
+            rel_end = min(chunk_duration, rel_start + 1.4)
+
+        abs_start = chunk_start + rel_start
+        abs_end = chunk_start + rel_end
         if video_duration > 0:
-            start = min(start, max(0.0, video_duration - 0.2))
-            end = min(end, video_duration)
-        if end <= start + 0.15:
-            end = start + 1.5
+            abs_start = min(abs_start, max(0.0, video_duration - 0.15))
+            abs_end = min(abs_end, video_duration)
 
         speaker = str(item.get("speaker", "M1")).strip().upper()
         if speaker == "M":
@@ -384,8 +477,8 @@ def _normalize_segments(raw_segments: List[Dict], video_duration: float) -> List
             speaker = "M1" if speaker.startswith("M") else ("F1" if speaker.startswith("F") else "N")
 
         cleaned.append({
-            "start": round(start, 2),
-            "end": round(end, 2),
+            "start": round(abs_start, 2),
+            "end": round(abs_end, 2),
             "speaker": speaker,
             "emotion": str(item.get("emotion", "natural")).strip(),
             "original": str(item.get("original", "")).strip(),
@@ -396,53 +489,55 @@ def _normalize_segments(raw_segments: List[Dict], video_duration: float) -> List
     return cleaned
 
 
-def analyze_and_translate_drama(
-    media_path: str,
-    mime_type: str,
+def _translate_single_chunk(
+    chunk: Dict,
+    chunk_num: int,
+    total_chunks: int,
     video_duration: float,
     api_keys: List[str],
     model_name: str,
     source_language: str,
     style_instruction: str,
+    prev_context: List[Dict],
     status_callback: Optional[Callable[[str], None]] = None,
 ) -> List[Dict]:
-    if not api_keys:
-        raise ValueError("មិនមាន Gemini API Key ទេ!")
-
     src_hint = (
         "Auto-detect the spoken language (likely Chinese, English, Thai, Korean, or Japanese)."
         if source_language.startswith("ស្វែងរក")
         else f"The spoken language is {source_language}."
     )
 
-    prompt = f"""You are an expert Khmer drama dubbing director and script translator.
-Analyze the entire uploaded media (total duration: {video_duration:.2f} seconds).
-{src_hint}
+    context_block = ""
+    if prev_context:
+        ctx_lines = "\n".join(
+            [f"- [{c['speaker']}] {c.get('original', '')} => {c['khmer']}" for c in prev_context[-3:]]
+        )
+        context_block = (
+            "\nPrevious dialogue context (ONLY for keeping speaker IDs M1/M2/F1/F2 consistent; DO NOT re-translate these):\n"
+            f"{ctx_lines}\n"
+        )
 
+    prompt = f"""You are an expert Khmer drama dubbing director and script translator.
+This is media part {chunk_num}/{total_chunks} with exact duration {chunk['duration']:.2f} seconds (from 0.00s to {chunk['duration']:.2f}s).
+{src_hint}
+{context_block}
 Style Guideline:
 {style_instruction}
 
-Instructions:
-1. Transcribe EVERY spoken dialogue line accurately with precise decimal timestamps in seconds (`start` and `end`).
-2. Identify each speaker's gender and distinct character role consistently using ONLY these tags:
-   - "M1" = main male speaker
-   - "M2" = second male speaker (deeper/older/antagonist)
-   - "M3" = third male speaker (younger/energetic)
-   - "F1" = main female speaker
-   - "F2" = second female speaker (sharp/higher/antagonist)
-   - "F3" = third female speaker (older/gentle)
-   - "N"  = narrator / voiceover
-3. Translate each line into PURE, natural spoken Khmer suitable for Text-to-Speech voice acting.
-   - CRITICAL: In the "khmer" field, write ONLY speakable Khmer words. Do NOT include any Chinese characters, English words, emojis, stage directions like (សើច) or [យំ], or punctuation-only lines like "...".
-   - Match the length of the Khmer sentence to the original duration so the voice actor can speak it smoothly without rushing.
-4. Do NOT skip spoken dialogue. Do NOT translate background music lyrics unless spoken as part of the story.
-5. Return ONLY a valid JSON array of objects with these exact keys:
-   - "start": float (seconds with 2 decimals, e.g. 1.25)
-   - "end": float (seconds with 2 decimals, e.g. 3.60)
-   - "speaker": string ("M1", "M2", "M3", "F1", "F2", "F3", or "N")
-   - "emotion": string (brief English mood like "angry", "sad", "teasing", "calm", "shocked", "romantic")
-   - "original": string (original transcript)
-   - "khmer": string (pure speakable Khmer translation)
+CRITICAL RULES FOR 100% COMPLETE TRANSLATION:
+1. Transcribe and translate EVERY SINGLE SPOKEN LINE from 0.00s ALL THE WAY to {chunk['duration']:.2f}s.
+   - NEVER stop early! NEVER skip short exclamations, fast arguments, whispers, or lines near the end of the clip!
+   - Timestamps (`start`, `end`) MUST be relative to THIS clip (between 0.00 and {chunk['duration']:.2f}).
+2. Assign consistent speaker tags throughout the drama using ONLY:
+   - "M1" (main male), "M2" (2nd male/deeper), "M3" (3rd male/younger)
+   - "F1" (main female), "F2" (2nd female/sharp), "F3" (3rd female/older)
+   - "N" (narrator)
+3. Translate into PURE, natural spoken Khmer for voice acting:
+   - In "khmer", write ONLY speakable Khmer words. NO Chinese characters, NO English words, NO emojis, NO stage directions like (សើច) or [យំ].
+   - Keep Khmer phrasing concise so it finishes cleanly within the timestamp.
+4. If this specific part has NO speech at all (only music/silence), return an empty JSON array `[]`.
+5. Return ONLY a valid JSON array with exact keys:
+   `start` (float), `end` (float), `speaker` (string), `emotion` (string), `original` (string), `khmer` (string).
 """
 
     candidate_models = _build_model_candidates(model_name, FALLBACK_MODEL_CHAIN)
@@ -453,8 +548,11 @@ Instructions:
         uploaded_file = None
         try:
             if status_callback:
-                status_callback(f"☁️ កំពុងបញ្ជូនសំឡេងទៅ Gemini (Key #{idx + 1})...")
-            uploaded_file = client.files.upload(file=media_path, config={"mime_type": mime_type})
+                m_start = f"{int(chunk['start'] // 60)}:{int(chunk['start'] % 60):02d}"
+                m_end = f"{int(chunk['end'] // 60)}:{int(chunk['end'] % 60):02d}"
+                status_callback(f"☁️ វគ្គ {chunk_num}/{total_chunks} ({m_start} → {m_end})៖ កំពុងបញ្ជូនទៅ Gemini...")
+
+            uploaded_file = client.files.upload(file=chunk["path"], config={"mime_type": chunk["mime"]})
 
             wait_tries = 0
             while getattr(uploaded_file.state, "name", str(uploaded_file.state)) == "PROCESSING" and wait_tries < 60:
@@ -471,37 +569,42 @@ Instructions:
                 for attempt in range(max_attempts):
                     try:
                         if status_callback:
-                            retry_txt = f" (សាកល្បងម្តងទៀត #{attempt + 1})" if attempt > 0 else ""
-                            status_callback(f"🧠 Gemini (`{cur_model}`){retry_txt} កំពុងស្តាប់ បំបែកតួអង្គ និងបកប្រែជាភាសាខ្មែរ...")
+                            retry_txt = f" (សាកម្តងទៀត)" if attempt > 0 else ""
+                            status_callback(
+                                f"🧠 វគ្គ {chunk_num}/{total_chunks} — Gemini (`{cur_model}`){retry_txt} កំពុងបកប្រែគ្រប់ប្រយោគ..."
+                            )
 
                         response = client.models.generate_content(
                             model=cur_model,
                             contents=[uploaded_file, prompt],
                             config=types.GenerateContentConfig(
                                 response_mime_type="application/json",
-                                temperature=0.35,
+                                temperature=0.3,
+                                max_output_tokens=8192,
                             ),
                         )
 
                         raw_items = _extract_json_array(response.text)
-                        segments = _normalize_segments(raw_items, video_duration)
-                        if not segments:
-                            raise ValueError("រកមិនឃើញប្រយោគសន្ទនានៅក្នុងវីដេអូនេះទេ។")
-                        return segments
+                        return _normalize_chunk_segments(
+                            raw_items,
+                            chunk_start=chunk["start"],
+                            chunk_duration=chunk["duration"],
+                            video_duration=video_duration,
+                        )
 
                     except Exception as e:
                         last_error = e
                         if _is_transient_error(e):
                             if attempt < max_attempts - 1:
                                 if status_callback:
-                                    status_callback(f"⏳ `{cur_model}` ជាប់រវល់ (503) — កំពុងរង់ចាំ 3 វិនាទី រួចសាកម្តងទៀត...")
+                                    status_callback(f"⏳ `{cur_model}` ជាប់រវល់ (503) — រង់ចាំ 3 វិនាទី...")
                                 time.sleep(3)
                                 continue
                             elif m_idx < len(candidate_models) - 1:
                                 next_m = candidate_models[m_idx + 1]
                                 if status_callback:
-                                    status_callback(f"🔄 `{cur_model}` ជាប់រវល់ — កំពុងប្តូរទៅ `{next_m}` ដោយស្វ័យប្រវត្តិ...")
-                                time.sleep(1.5)
+                                    status_callback(f"🔄 ប្តូរទៅ `{next_m}` ដោយស្វ័យប្រវត្តិ...")
+                                time.sleep(1.2)
                                 break
                         elif "404" in str(e) or "NOT_FOUND" in str(e).upper():
                             if m_idx < len(candidate_models) - 1:
@@ -521,7 +624,71 @@ Instructions:
                 except Exception:
                     pass
 
-    raise RuntimeError(f"ការបកប្រែជាមួយ Gemini បរាជ័យ៖ {last_error}")
+    raise RuntimeError(f"វគ្គទី {chunk_num}/{total_chunks} បកប្រែបរាជ័យ៖ {last_error}")
+
+
+def analyze_and_translate_drama_full(
+    video_path: str,
+    work_dir: str,
+    video_duration: float,
+    api_keys: List[str],
+    model_name: str,
+    source_language: str,
+    style_instruction: str,
+    chunk_sec: int = 45,
+    include_video: bool = False,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> List[Dict]:
+    """Slice media into 45s chunks and translate 100% of the episode cleanly."""
+    if progress_callback:
+        progress_callback(0.05, "✂️ កំពុងកាត់សំឡេងជាវគ្គខ្លីៗ (45 វិនាទី/វគ្គ) ដើម្បីបកប្រែឱ្យអស់ ១០០%...")
+
+    chunks = split_media_into_chunks(
+        video_path=video_path,
+        work_dir=work_dir,
+        total_duration=video_duration,
+        chunk_sec=chunk_sec,
+        include_video=include_video,
+    )
+
+    all_segments: List[Dict] = []
+    total_chunks = len(chunks)
+
+    for c_idx, chunk in enumerate(chunks, start=1):
+        def _chunk_status(msg: str):
+            if progress_callback:
+                frac = 0.08 + ((c_idx - 0.5) / max(total_chunks, 1)) * 0.37
+                progress_callback(frac, msg)
+
+        chunk_segs = _translate_single_chunk(
+            chunk=chunk,
+            chunk_num=c_idx,
+            total_chunks=total_chunks,
+            video_duration=video_duration,
+            api_keys=api_keys,
+            model_name=model_name,
+            source_language=source_language,
+            style_instruction=style_instruction,
+            prev_context=all_segments[-3:],
+            status_callback=_chunk_status,
+        )
+        all_segments.extend(chunk_segs)
+
+        # Free chunk file immediately to save disk/RAM
+        if os.path.exists(chunk["path"]):
+            try:
+                os.remove(chunk["path"])
+            except OSError:
+                pass
+
+        if progress_callback:
+            frac = 0.08 + (c_idx / max(total_chunks, 1)) * 0.37
+            progress_callback(frac, f"✅ បកប្រែរួចវគ្គ {c_idx}/{total_chunks} (សរុប {len(all_segments)} ប្រយោគ)")
+
+    all_segments.sort(key=lambda x: x["start"])
+    if not all_segments:
+        raise ValueError("រកមិនឃើញប្រយោគសន្ទនានៅក្នុងវីដេអូនេះទេ។")
+    return all_segments
 
 
 def save_audio_bytes_as_wav(raw_bytes: bytes, out_wav: str, sample_rate: int = 24000) -> None:
@@ -645,7 +812,7 @@ def synthesize_line_edge_tts(text: str, speaker: str, out_wav: str) -> None:
         raise RuntimeError(f"បំប្លែងសំឡេង Edge-TTS បរាជ័យ៖ {err[-200:]}")
 
 
-def normalize_and_fit_segment(raw_wav: str, fitted_wav: str, max_slot_sec: float, max_speed: float = 1.42) -> None:
+def normalize_and_fit_segment(raw_wav: str, fitted_wav: str, max_slot_sec: float, max_speed: float = 1.45) -> None:
     seg_dur = get_media_duration(raw_wav)
     filters = ["silenceremove=start_periods=1:start_silence=0.04:start_threshold=-45dB"]
 
@@ -674,11 +841,6 @@ def synthesize_all_segments(
     tts_model: str = "gemini-2.5-flash-preview-tts",
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Tuple[List[Dict], int]:
-    """
-    Generate fitted WAV clips for all segments with smart cross-engine failover.
-    If Edge-TTS fails 2 times consecutively (e.g. cloud IP block), automatically switches
-    the rest of the video to Gemini AI Voice so processing finishes smoothly.
-    """
     dub_clips = []
     fallback_count = 0
     edge_consecutive_fails = 0
@@ -697,7 +859,7 @@ def synthesize_all_segments(
 
         if i + 1 < total:
             next_start = float(segments[i + 1]["start"])
-            max_slot = max(end - start, next_start - start - 0.08)
+            max_slot = max(end - start, next_start - start - 0.06)
         else:
             max_slot = max(end - start, (video_duration - start) if video_duration > start else 4.0)
 
@@ -754,7 +916,7 @@ def synthesize_all_segments(
                 if progress_callback:
                     progress_callback(
                         (i + 1) / max(total, 1),
-                        f"🔄 Edge-TTS ជាប់រវល់នៅប្រយោគ #{i + 1} — កំពុងប្តូរទៅ Gemini AI Voice ស្វ័យប្រវត្តិ...",
+                        f"🔄 Edge-TTS ជាប់រវល់នៅប្រយោគ #{i + 1} — ប្តូរទៅ Gemini AI Voice ស្វ័យប្រវត្តិ...",
                     )
                 fallback_count += 1
                 synthesized = _try_gemini()
@@ -812,10 +974,18 @@ def render_dubbed_video(
     dub_clips: List[Dict],
     output_mp4: str,
     work_dir: str,
-    bgm_volume: float = 0.18,
-    voice_volume: float = 1.25,
+    video_duration: float,
+    mix_mode: str = "duck",
+    bgm_volume: float = 0.05,
+    voice_volume: float = 1.50,
     status_callback: Optional[Callable[[str], None]] = None,
 ) -> str:
+    """
+    Mix timed Khmer AI voices with original video audio:
+    - 'mute': 0% original sound (100% pure Khmer AI voice)
+    - 'duck': Heavy original reduction + lowpass + automatic sidechain ducking whenever Khmer speaks
+    - 'normal': Standard volume mix
+    """
     if not dub_clips:
         raise ValueError("មិនមានឯកសារសំឡេងសម្រាប់បញ្ចូលក្នុងវីដេអូទេ។")
 
@@ -851,56 +1021,86 @@ def render_dubbed_video(
             raise RuntimeError(f"មិនអាចរួមបញ្ចូលសំឡេងបានទេ៖ {err[-300:]}")
 
     if status_callback:
-        status_callback("🎬 កំពុងបញ្ចូលសំឡេងខ្មែរទៅក្នុងវីដេអូ (Render MP4)...")
+        status_callback("🎬 កំពុងបញ្ចូលសំឡេងខ្មែរ និងសម្រួលសំឡេងដើម (Render MP4)...")
 
     vid_has_audio = has_audio_stream(video_path)
-    if vid_has_audio and bgm_volume > 0.005:
-        filter_complex = (
-            f"[0:a]volume={bgm_volume:.2f}[bgm];"
-            f"[1:a]volume={voice_volume:.2f}[vox];"
-            f"[bgm][vox]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"alimiter=limit=0.95[aout]"
-        )
-        cmd = [
+    safe_dur = max(video_duration, get_media_duration(voice_track), 1.0)
+
+    def _build_render_cmd(filter_complex: str, vcodec: str = "copy") -> List[str]:
+        cmd_out = [
             "ffmpeg", "-y",
             "-i", video_path,
             "-i", voice_track,
             "-filter_complex", filter_complex,
             "-map", "0:v:0",
             "-map", "[aout]",
-            "-c:v", "copy",
+            "-c:v", vcodec,
+        ]
+        if vcodec != "copy":
+            cmd_out.extend(["-preset", "veryfast"])
+        cmd_out.extend([
             "-c:a", "aac", "-b:a", "192k",
             "-shortest",
             "-movflags", "+faststart",
             output_mp4,
-        ]
+        ])
+        return cmd_out
+
+    # Build primary filtergraph based on selected mix_mode
+    if not vid_has_audio or mix_mode == "mute" or bgm_volume <= 0.005:
+        primary_filter = (
+            f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"dynaudnorm=f=150:g=15,volume={voice_volume:.2f},"
+            f"apad=whole_dur={safe_dur:.2f},atrim=0:{safe_dur:.2f},"
+            f"alimiter=limit=0.95[aout]"
+        )
+        simple_filter = (
+            f"[1:a]volume={voice_volume:.2f},apad=whole_dur={safe_dur:.2f},atrim=0:{safe_dur:.2f},"
+            f"alimiter=limit=0.95[aout]"
+        )
+    elif mix_mode == "duck":
+        # Heavy reduction + lowpass (muffles harsh original speech) + sidechain ducking when Khmer speaks
+        primary_filter = (
+            f"[0:a]aformat=sample_rates=44100:channel_layouts=stereo,lowpass=f=2600,volume={bgm_volume:.3f}[bgm_raw];"
+            f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,dynaudnorm=f=150:g=15,volume={voice_volume:.2f},"
+            f"apad=whole_dur={safe_dur:.2f},atrim=0:{safe_dur:.2f},asplit=2[vox_main][vox_sc];"
+            f"[bgm_raw][vox_sc]sidechaincompress=threshold=0.012:ratio=14:attack=20:release=260[bgm_ducked];"
+            f"[bgm_ducked][vox_main]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            f"alimiter=limit=0.95[aout]"
+        )
+        simple_filter = (
+            f"[0:a]volume={bgm_volume * 0.5:.3f}[bgm];"
+            f"[1:a]volume={voice_volume:.2f},apad=whole_dur={safe_dur:.2f},atrim=0:{safe_dur:.2f}[vox];"
+            f"[bgm][vox]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+        )
     else:
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", video_path,
-            "-i", voice_track,
-            "-filter_complex", f"[1:a]volume={voice_volume:.2f},alimiter=limit=0.95[aout]",
-            "-map", "0:v:0",
-            "-map", "[aout]",
-            "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "192k",
-            "-shortest",
-            "-movflags", "+faststart",
-            output_mp4,
-        ]
+        primary_filter = (
+            f"[0:a]volume={bgm_volume:.3f}[bgm];"
+            f"[1:a]dynaudnorm=f=150:g=15,volume={voice_volume:.2f},apad=whole_dur={safe_dur:.2f},atrim=0:{safe_dur:.2f}[vox];"
+            f"[bgm][vox]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+        )
+        simple_filter = (
+            f"[0:a]volume={bgm_volume:.3f}[bgm];"
+            f"[1:a]volume={voice_volume:.2f},apad=whole_dur={safe_dur:.2f},atrim=0:{safe_dur:.2f}[vox];"
+            f"[bgm][vox]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+        )
 
-    code, _, err = run_cmd(cmd)
-    if code != 0 or not os.path.exists(output_mp4):
-        fallback_cmd = [c for c in cmd]
-        v_idx = fallback_cmd.index("-c:v")
-        fallback_cmd[v_idx + 1] = "libx264"
-        fallback_cmd.insert(v_idx + 2, "-preset")
-        fallback_cmd.insert(v_idx + 3, "veryfast")
-        code2, _, err2 = run_cmd(fallback_cmd)
-        if code2 != 0 or not os.path.exists(output_mp4):
-            raise RuntimeError(f"Render វីដេអូបរាជ័យ៖ {err2[-300:]}")
+    # Attempt 1: Primary filter + fast stream-copy video
+    code, _, err = run_cmd(_build_render_cmd(primary_filter, "copy"))
+    if code == 0 and os.path.exists(output_mp4):
+        return output_mp4
 
-    return output_mp4
+    # Attempt 2: Simple fallback filter + fast stream-copy video
+    code2, _, err2 = run_cmd(_build_render_cmd(simple_filter, "copy"))
+    if code2 == 0 and os.path.exists(output_mp4):
+        return output_mp4
+
+    # Attempt 3: Re-encode video (for WebM/VP9 inputs) + simple filter
+    code3, _, err3 = run_cmd(_build_render_cmd(simple_filter, "libx264"))
+    if code3 == 0 and os.path.exists(output_mp4):
+        return output_mp4
+
+    raise RuntimeError(f"Render វីដេអូបរាជ័យ៖ {err3[-300:]}")
 
 
 def _fmt_srt_time(seconds: float) -> str:
@@ -1191,7 +1391,15 @@ with st.sidebar:
     tts_model_name = st.selectbox("ម៉ូដែលសំឡេង Gemini TTS (បម្រុង/ផ្ទាល់)", GEMINI_TTS_MODELS, index=0)
 
     st.divider()
-    st.caption("⚡ All-in-One v2.5 (Auto-Failover Enabled)")
+    chunk_sec = st.slider(
+        "✂️ កាត់វគ្គបកប្រែ (វិនាទី/វគ្គ)",
+        min_value=30,
+        max_value=90,
+        value=45,
+        step=5,
+        help="កាត់ខ្លី (40-45 វិនាទី) ជួយឱ្យ Gemini បកប្រែបានអស់ ១០០% មិនរំលងប្រយោគ និងមិនដាច់ពាក់កណ្តាល។",
+    )
+    st.caption("⚡ All-in-One v3.0 (100% Chunked + Auto-Duck)")
 
 apply_theme_css(THEMES[st.session_state.theme_name])
 
@@ -1202,7 +1410,7 @@ st.markdown(
     """
     <div class="hero-box">
         <h1>🎬 បកប្រែរឿងនិយាយខ្មែរ AI</h1>
-        <p>បកប្រែរឿង បំបែកតួប្រុស-ស្រី បញ្ចូលសំឡេងខ្មែរស្វ័យប្រវត្តិ & ជីមីណាយឆាត (All-in-One v2.5)</p>
+        <p>បកប្រែរឿងឱ្យអស់ ១០០% បំបែកតួប្រុស-ស្រី បន្ថយសំឡេងដើមស្វ័យប្រវត្តិ & ជីមីណាយឆាត (v3.0)</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -1266,14 +1474,26 @@ with tab_dub:
     with col2:
         selected_style = st.selectbox("🎭 រចនាបថបកប្រែរឿង", list(DRAMA_STYLES.keys()), index=0)
 
+    # Clear Audio Mode Control (fixes loud original audio!)
+    selected_mix_label = st.selectbox(
+        "🎚️ របៀបគ្រប់គ្រងសំឡេងរឿងដើម (កុំឱ្យលឺសំឡេងចិនលាយ)",
+        options=list(AUDIO_MIX_MODES.keys()),
+        index=1,
+    )
+    mix_mode = AUDIO_MIX_MODES[selected_mix_label]
+
     col3, col4 = st.columns(2)
     with col3:
-        bgm_vol = st.slider("🎵 សំឡេងរឿងដើម (BGM %)", 0, 60, 18, step=2) / 100.0
+        if mix_mode == "mute":
+            bgm_vol = 0.0
+            st.slider("🎵 សំឡេងរឿងដើម (បិទ 0%)", 0, 35, 0, disabled=True)
+        else:
+            bgm_vol = st.slider("🎵 សំឡេងរឿងដើម (BGM %)", 0, 35, 5, step=1) / 100.0
     with col4:
-        voice_vol = st.slider("🔊 កម្រិតសំឡេងបញ្ចូលខ្មែរ (%)", 80, 180, 130, step=5) / 100.0
+        voice_vol = st.slider("🔊 កម្រិតសំឡេងបញ្ចូលខ្មែរ (%)", 100, 220, 150, step=10) / 100.0
 
     use_video_vision = st.toggle(
-        "👁️ ឱ្យ Gemini មើលរូបភាពក្នុងវីដេអូផង (ជួយបំបែកតួប្រុស/ស្រីកាន់តែច្បាស់ តែប្រើ RAM ច្រើនជាង)",
+        "👁️ ឱ្យ Gemini មើលរូបភាពក្នុងវីដេអូផង (ជួយបំបែកតួប្រុស/ស្រីកាន់តែច្បាស់ តែយឺតជាងបន្តិច)",
         value=False,
     )
 
@@ -1303,33 +1523,30 @@ with tab_dub:
                 vid_dur = get_media_duration(input_video_path)
                 st.session_state.video_duration = vid_dur
 
-                status_box.info("🎧 ជំហាន ១/៣៖ កំពុងដកសំឡេងដើមចេញពីវីដេអូ...")
-                prog_bar.progress(0.10)
-                ai_media_path, ai_mime = prepare_media_for_gemini(
-                    input_video_path, work_dir, include_video=use_video_vision
-                )
-
-                def _on_status(msg: str):
+                def _on_trans_progress(frac: float, msg: str):
                     status_box.info(msg)
+                    prog_bar.progress(min(0.45, max(0.0, frac)))
 
-                prog_bar.progress(0.22)
-                segments = analyze_and_translate_drama(
-                    media_path=ai_media_path,
-                    mime_type=ai_mime,
+                segments = analyze_and_translate_drama_full(
+                    video_path=input_video_path,
+                    work_dir=work_dir,
                     video_duration=vid_dur,
                     api_keys=active_keys,
                     model_name=model_name,
                     source_language=source_lang,
                     style_instruction=DRAMA_STYLES[selected_style],
-                    status_callback=_on_status,
+                    chunk_sec=chunk_sec,
+                    include_video=use_video_vision,
+                    progress_callback=_on_trans_progress,
                 )
                 st.session_state.segments = segments
                 prog_bar.progress(0.45)
 
                 if run_script_only:
                     prog_bar.progress(1.0)
+                    last_t = segments[-1]["end"] if segments else 0.0
                     status_box.success(
-                        f"✅ បកប្រែស្គ្រីបរួចរាល់ចំនួន **{len(segments)} ប្រយោគ**! ចូលទៅផ្ទាំង **'📝 កែស្គ្រីប & ដូរតួ'** ដើម្បីកែសម្រួល រួចចុចបញ្ចូលសំឡេង។"
+                        f"✅ បកប្រែស្គ្រីបរួចរាល់ចំនួន **{len(segments)} ប្រយោគ** (ដល់វិនាទី {last_t:.1f}s / {vid_dur:.1f}s)! ចូលទៅផ្ទាំង **'📝 កែស្គ្រីប & ដូរតួ'**។"
                     )
                 else:
                     def _on_tts_progress(frac: float, msg: str):
@@ -1356,9 +1573,11 @@ with tab_dub:
                         dub_clips=dub_clips,
                         output_mp4=out_mp4,
                         work_dir=work_dir,
+                        video_duration=vid_dur,
+                        mix_mode=mix_mode,
                         bgm_volume=bgm_vol,
                         voice_volume=voice_vol,
-                        status_callback=_on_status,
+                        status_callback=lambda m: status_box.info(m),
                     )
 
                     with open(out_mp4, "rb") as f:
@@ -1366,13 +1585,10 @@ with tab_dub:
                     st.session_state.dubbed_video_name = f"{base_name}_KhmerAI.mp4"
 
                     prog_bar.progress(1.0)
-                    extra_note = (
-                        f" (ប្រព័ន្ធបានប្តូរសំឡេងបម្រុងស្វ័យប្រវត្តិ {fb_count} ដង)"
-                        if fb_count > 0
-                        else ""
-                    )
+                    last_t = segments[-1]["end"] if segments else 0.0
+                    extra_note = f" (ប្តូរសំឡេងបម្រុង {fb_count} ដង)" if fb_count > 0 else ""
                     status_box.success(
-                        f"🎉 បកប្រែ និងបញ្ចូលសំឡេងខ្មែររួចរាល់ ({len(dub_clips)}/{len(segments)} ប្រយោគ)!{extra_note}"
+                        f"🎉 រួចរាល់ ១០០%! បកប្រែបាន {len(dub_clips)}/{len(segments)} ប្រយោគ (ដល់ {last_t:.1f}s / {vid_dur:.1f}s){extra_note}"
                     )
 
             except Exception as e:
@@ -1425,7 +1641,7 @@ with tab_edit:
         st.info("📝 មិនទាន់មានស្គ្រីបនៅឡើយទេ។ សូម Upload វីដេអូហើយចុចបកប្រែនៅផ្ទាំង **'🎬 បកប្រែ & បញ្ចូលសំឡេង'** ជាមុនសិន។")
     else:
         st.markdown(f"#### 🎭 កែសម្រួលស្គ្រីបសន្ទនា ({len(st.session_state.segments)} ប្រយោគ)")
-        st.caption("អ្នកអាចកែពាក្យខ្មែរ ឬប្តូរសំឡេងតួអង្គ (M1/M2/M3/F1/F2/F3/N) រួចចុចបង្កើតសំឡេងឡើងវិញដោយមិនបាច់បកប្រែម្តងទៀត!")
+        st.caption("កែពាក្យខ្មែរ ឬប្តូរតួអង្គ រួចចុចបង្កើតសំឡេងឡើងវិញ (ប្រើការកំណត់សំឡេងដើមពីផ្ទាំងទី ១) ដោយមិនបាច់បកប្រែម្តងទៀត!")
 
         speaker_keys = list(SPEAKER_PROFILES.keys())
         updated_segments = []
@@ -1520,6 +1736,8 @@ with tab_edit:
                         dub_clips=dub_clips,
                         output_mp4=out_mp4,
                         work_dir=work_dir,
+                        video_duration=st.session_state.video_duration,
+                        mix_mode=mix_mode,
                         bgm_volume=bgm_vol,
                         voice_volume=voice_vol,
                         status_callback=lambda m: status_box2.info(m),
