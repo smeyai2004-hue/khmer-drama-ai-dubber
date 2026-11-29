@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.env
+.streamlit/secrets.toml
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+.DS_Store
+Thumbs.db
